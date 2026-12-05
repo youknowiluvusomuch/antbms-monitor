@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- lightning bolt, centred inside the 72dp safe zone -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M55.5,26 L72.0,26 L61.5,48.5 L70.5,48.5 L52.5,82 L56.0,55.5 L47.0,55.5 Z" />
+</vector>

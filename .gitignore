@@ -1,0 +1,34 @@
+# 构建产物
+build/
+gen/
+*.apk
+!release/*.apk
+*.apk.idsig
+!release/*.apk.idsig
+
+# 签名密钥 —— 绝对不能提交！
+keys/
+*.pem
+*.p12
+*.jks
+*.keystore
+password.txt
+
+# 本机配置 / 日志
+*.log
+*.tmp
+soak/
+*.csv
+
+# 编辑器
+.idea/
+.vscode/
+*.iml
+*.class
+.DS_Store
+Thumbs.db
+
+# 临时目录
+__pycache__/
+*.pyc
+_probe*

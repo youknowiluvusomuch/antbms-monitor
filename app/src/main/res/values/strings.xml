@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">蚂蚁BMS</string>
+    <string name="subtitle">ANT BMS · BLE 实时监视</string>
+    <string name="scan">扫描设备</string>
+    <string name="disconnect">断开</string>
+    <string name="demo">模拟数据</string>
+    <string name="demo_off">停止模拟</string>
+    <string name="only_ant">仅显示 ANT / 疑似蚂蚁设备</string>
+    <string name="status_idle">未连接</string>
+    <string name="label_volt">总电压</string>
+    <string name="label_amp">电流</string>
+    <string name="label_power">功率</string>
+    <string name="label_soc">电量</string>
+    <string name="card_devices">附近设备</string>
+    <string name="card_cells">电芯电压</string>
+    <string name="card_detail">电池信息</string>
+    <string name="card_log">通信日志</string>
+    <string name="hint_scan">点「扫描设备」搜索附近的蚂蚁保护板（BLE 名称通常含 ANT）</string>
+</resources>
