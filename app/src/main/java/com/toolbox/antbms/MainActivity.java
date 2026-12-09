@@ -953,20 +953,23 @@ public final class MainActivity extends Activity {
 
     private void testSend() {
         if (!push.ready()) {
-            toast("先填企业微信机器人的 webhook");
+            toast("请先填写有效的企业微信机器人 webhook 地址或 36 位 key");
             return;
         }
+        BmsReading sample = last != null ? last : BmsForegroundService.liveReading();
         pushTestButton.setEnabled(false);
         pushTestButton.setText("发送中…");
         appendLog("→ 测试推送");
-        String markdown = WeComBot.buildMarkdown(last, invertCurrent, lastSourceLabel() + " · 测试");
+        long seqPreview = soak == null ? 0L : soak.nextSequencePreview();
+        String markdown = PushCard.markdown(sample, invertCurrent,
+                lastSourceLabel() + " · 测试", new java.util.Date(), seqPreview, 0L);
         long firedWall = System.currentTimeMillis();
-        bot.send(push.webhook, markdown, (ok, detail) -> {
+        bot.send(push.webhook, markdown, (WeComBot.Result res) -> {
             pushTestButton.setEnabled(true);
             pushTestButton.setText("测试发送");
-            appendLog((ok ? "✅ " : "❌ ") + "测试推送：" + detail);
-            pushStatus.setText(ok ? "测试成功，已发到群里" : "测试失败：" + detail);
-            pushStatus.setTextColor(ok ? C_CHARGE : C_BAD);
+            appendLog((res.ok ? "✅ " : "❌ ") + "测试推送：" + res.detail);
+            pushStatus.setText(res.ok ? "测试成功，已发到群里" : "测试失败：" + res.detail);
+            pushStatus.setTextColor(res.ok ? C_CHARGE : C_BAD);
             if (soak != null) {
                 SoakLog.Entry e = new SoakLog.Entry();
                 e.scheduledWall = firedWall;
@@ -974,9 +977,9 @@ public final class MainActivity extends Activity {
                 e.gapMs = 0;
                 e.driftMs = 0;
                 e.uptimeMs = SystemClock.elapsedRealtime();
-                e.ok = ok;
-                e.reason = "手动测试";
-                e.detail = detail;
+                e.ok = res.ok;
+                e.reason = res.ok ? "手动测试" : (res.isRateLimited() ? "企微限流" : (res.isPermanent() ? "配置错误" : "手动测试失败"));
+                e.detail = res.detail;
                 // 间隔传 0：手动发送不参与漏触发判定，但照样计入累计次数
                 soak.append(e, 0);
                 refreshSoakPanel();
@@ -993,22 +996,46 @@ public final class MainActivity extends Activity {
             appendLog("前台服务已停止，可手动重连设备");
             pushToggleButton.setText("开始定时");
             pushToggleButton.setTextColor(C_TEXT);
+            statusPill.setText("未连接");
+            statusPill.setBackgroundResource(R.drawable.pill_idle);
+            statusPill.setTextColor(C_TEXT2);
             appendLog("停止定时推送，闹钟链已撤销");
         } else {
             if (!push.ready()) {
-                toast("先填企业微信机器人的 webhook");
+                toast("请先填写有效的企业微信机器人 webhook 地址或 36 位 key");
+                return;
+            }
+            if (!push.hasDevice()) {
+                toast("请先在「附近设备」扫描并连接一次真实保护板，后台定时才能自动采集");
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissionsIfNeeded();
+                toast("请先授予「附近的设备」蓝牙权限后再开启定时");
                 return;
             }
             if (!ensureExactAlarmPermission()) return;
+
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                appendLog("⚠ 提示：尚未将电池设为「不受限制」，息屏久了可能被系统断网（可点底部黄色提示卡片设置）");
+            }
+
+            if (demo != null && demo.running()) {
+                stopDemo();
+            }
             push.enabled = true;
             push.invertCurrent = invertCurrent;
             push.save();
-            // Hand the link over: the service will bind the same board.
-            if (service.connected()) {
+            // Hand the link over: 释放 Activity 侧连接后预留 650ms 让单连接保护板恢复广播，避免撞出 status=133
+            boolean handedOver = false;
+            if (service.connected() || service.connecting()) {
                 service.disconnect();
-                appendLog("蓝牙链路交给前台服务");
+                handedOver = true;
+                appendLog("蓝牙链路平滑移交前台服务（650ms 广播恢复缓冲）");
             }
-            BmsForegroundService.start(this);
+            BmsForegroundService.startWithHandoverDelay(this, handedOver ? 650L : 0L);
             pushToggleButton.setText("停止定时");
             pushToggleButton.setTextColor(C_DISCHARGE);
             appendLog("开始定时推送，每 " + PushSettings.describe(push.intervalSeconds) + " 一次（前台服务 + 精确闹钟）");
@@ -1023,10 +1050,17 @@ public final class MainActivity extends Activity {
             try {
                 startActivity(new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
                         Uri.parse("package:" + getPackageName())));
-                toast("请开启「闹钟和提醒」，否则推送会被系统延后");
+                toast("请开启「闹钟和提醒」权限后返回，再点击「开始定时」");
+                return false;
             } catch (ActivityNotFoundException e) {
-                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:" + getPackageName())));
+                try {
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + getPackageName())));
+                    toast("请在应用设置中开启「闹钟和提醒」权限");
+                    return false;
+                } catch (Throwable ignored) {
+                    // 极端裁剪 ROM 无对应设置页时降级使用非精确闹钟放行，不卡死用户
+                }
             }
         }
         return true;
@@ -1037,9 +1071,13 @@ public final class MainActivity extends Activity {
         if (intervalButton != null) {
             intervalButton.setText(PushSettings.describe(push.intervalSeconds));
         }
+        if (pushToggleButton != null) {
+            pushToggleButton.setText(push.enabled ? "停止定时" : "开始定时");
+            pushToggleButton.setTextColor(push.enabled ? C_DISCHARGE : C_TEXT);
+        }
         StringBuilder sb = new StringBuilder();
         if (!push.ready()) {
-            sb.append("未配置 webhook");
+            sb.append("未配置有效 webhook 或 key");
             pushStatus.setTextColor(C_MUTED);
         } else if (push.enabled) {
             sb.append("定时中 · 每 ").append(PushSettings.describe(push.intervalSeconds)).append(" 一次");
@@ -1047,6 +1085,7 @@ public final class MainActivity extends Activity {
             pushStatus.setTextColor(C_CHARGE);
         } else {
             sb.append("已配置 · 定时未开启");
+            if (!push.hasDevice()) sb.append("（尚未绑定保护板）");
             pushStatus.setTextColor(C_TEXT2);
         }
         if (!PushAlarms.exactAllowed(this)) {
@@ -1062,7 +1101,9 @@ public final class MainActivity extends Activity {
 
     private String lastSourceLabel() {
         if (demo != null && demo.running()) return "模拟数据";
-        return service.connected() ? "蓝牙实时" : "上次读数";
+        if (service.connected()) return "蓝牙实时";
+        if (BmsForegroundService.liveConnected()) return "后台实时";
+        return "上次读数";
     }
 
     // ---------------------------------------------------------------- realme / colorOS battery policy
@@ -1135,23 +1176,17 @@ public final class MainActivity extends Activity {
     }
 
     private void setUpScheduler() {
-        soak = new SoakLog(new SoakLog.Store() {
-            private final android.content.SharedPreferences p =
-                    getSharedPreferences("antbms_soak", Context.MODE_PRIVATE);
-
-            @Override
-            public String read() {
-                return p.getString("log", "");
-            }
-
-            @Override
-            public void write(String value) {
-                p.edit().putString("log", value).apply();
-            }
-        });
+        // 与前台服务共享同一个进程级 SoakLog 单例，界面刷新、手动测试与清空实时同步无覆盖
+        soak = BmsForegroundService.sharedSoak(this);
         if (push.enabled) {
             pushToggleButton.setText("停止定时");
             pushToggleButton.setTextColor(C_DISCHARGE);
+            if (!BmsForegroundService.isRunning() && push.ready() && push.hasDevice()) {
+                try {
+                    BmsForegroundService.start(this);
+                } catch (Throwable ignored) {
+                }
+            }
         }
         refreshSoakPanel();
         refreshPushStatus();
@@ -1179,6 +1214,20 @@ public final class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         sb.append(String.format(Locale.ROOT, "成功率 %.0f%%（%s 成功 / %s 失败）\n",
                 s.successRate(), count(s.ok), count(s.fail)));
+        int winFailTotal = s.windowFailNoData + s.windowFailRateLimit
+                + s.windowFailNetwork + s.windowFailConfig + s.windowFailOther;
+        if (winFailTotal > 0) {
+            sb.append(String.format(Locale.ROOT,
+                    "近窗失败分布：无读数 %d · 网络 %d · 限流 %d · 配置 %d",
+                    s.windowFailNoData, s.windowFailNetwork, s.windowFailRateLimit, s.windowFailConfig));
+            if (s.windowFailOther > 0) {
+                sb.append(" · 其他 ").append(s.windowFailOther);
+            }
+            sb.append('\n');
+            if (s.lastFailSummary != null && !s.lastFailSummary.isEmpty()) {
+                sb.append("最近异常：").append(s.lastFailSummary).append('\n');
+            }
+        }
         sb.append(String.format(Locale.ROOT, "覆盖时长 %s　重启 %d 次\n", duration(s.coveredMs), s.reboots));
         sb.append(String.format(Locale.ROOT, "间隔 最小 %.1fs / 最大 %.1fs\n", s.minGapMs / 1000f, s.maxGapMs / 1000f));
         sb.append(String.format(Locale.ROOT, "漂移 平均 %dms / 最大 %dms\n", s.avgDriftMs, s.maxDriftMs));
@@ -1374,12 +1423,13 @@ public final class MainActivity extends Activity {
         push.deviceAddress = hit.address;
         push.save();
         if (push.enabled) {
-            // The foreground service owns the only GATT link while the schedule is armed; two
-            // clients on one board make the second connect fail with status 133.
-            BmsForegroundService.stop(this);
-            BmsForegroundService.start(this);
-            appendLog("定时进行中：改由前台服务连接 " + hit.label());
-            toast("定时推送已接管连接");
+            // 定时运行期间由前台服务独占唯一 GATT 链路；直接重发 ACTION_START 即可热切换设备，无需先 stop 造成竞态
+            if (service.connected() || service.connecting()) {
+                service.disconnect();
+            }
+            BmsForegroundService.startWithHandoverDelay(this, 350L);
+            appendLog("定时进行中：交由前台服务连接 " + hit.label());
+            toast("定时推送已接管并连接新设备");
             return;
         }
         service.connect(device);
@@ -1400,10 +1450,28 @@ public final class MainActivity extends Activity {
 
     private void refreshAgeTick() {
         main.postDelayed(new Runnable() {
+            private long lastSyncedBgElapsed;
+
             @Override
             public void run() {
+                if (push != null && push.enabled && (demo == null || !demo.running())) {
+                    boolean bgConn = BmsForegroundService.liveConnected();
+                    String bgText = BmsForegroundService.liveStatus();
+                    if (bgText != null && !bgText.isEmpty()) {
+                        statusPill.setText(bgText);
+                        statusPill.setBackgroundResource(bgConn ? R.drawable.pill_ok : R.drawable.pill_idle);
+                        statusPill.setTextColor(bgConn ? C_CHARGE : C_TEXT2);
+                    }
+                    BmsReading bgReading = BmsForegroundService.liveReading();
+                    long bgElapsed = BmsForegroundService.liveReadingElapsed();
+                    if (bgReading != null && bgElapsed > lastSyncedBgElapsed) {
+                        lastSyncedBgElapsed = bgElapsed;
+                        applyReading(bgReading, false);
+                        lastUiAt = bgElapsed;
+                    }
+                }
                 if (last != null) {
-                    long age = (SystemClock.elapsedRealtime() - lastUiAt) / 1000;
+                    long age = Math.max(0L, (SystemClock.elapsedRealtime() - lastUiAt) / 1000);
                     if (age < 2) {
                         rowAge.setText("刚刚");
                         rowAge.setTextColor(C_CHARGE);
@@ -1414,8 +1482,12 @@ public final class MainActivity extends Activity {
                         rowAge.setText(age + " 秒前（数据过期）");
                         rowAge.setTextColor(C_BAD);
                     }
-                    rowFrames.setText(service.parser().goodFrames() + " 好 / " + service.parser().badFrames() + " 坏"
-                            + (demo.running() ? "（模拟）" : ""));
+                    if (!push.enabled) {
+                        rowFrames.setText(service.parser().goodFrames() + " 好 / " + service.parser().badFrames() + " 坏"
+                                + (demo.running() ? "（模拟）" : ""));
+                    } else {
+                        rowFrames.setText("前台服务守护采集中");
+                    }
                 }
                 main.postDelayed(this, 1000);
             }

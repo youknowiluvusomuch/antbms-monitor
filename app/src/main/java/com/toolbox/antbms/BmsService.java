@@ -33,6 +33,9 @@ public final class BmsService {
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final UUID BATTERY_SERVICE = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb");
 
+    /** 单次 GATT 握手与服务发现的最长容忍时间；未超时前绝不重复 disconnect 自断。 */
+    private static final long CONNECT_TIMEOUT_MS = 12_000L;
+
     private final Context context;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AntParser parser = new AntParser();
@@ -40,6 +43,9 @@ public final class BmsService {
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic channel;
     private Listener listener;
+    private String targetAddress;
+    private volatile boolean connecting;
+    private volatile long connectStartedAt;
     private boolean polling;
     private boolean subscribing;
     private long startedAt;
@@ -60,7 +66,20 @@ public final class BmsService {
     }
 
     public boolean connected() {
-        return channel != null;
+        return channel != null && gatt != null;
+    }
+
+    /** 是否正在与保护板建立 GATT 连接或发现服务（未超过 12 秒握手窗口）。 */
+    public boolean connecting() {
+        return connecting && gatt != null
+                && (SystemClock.elapsedRealtime() - connectStartedAt < CONNECT_TIMEOUT_MS);
+    }
+
+    /** 目标设备是否已连接或正处于正常连接握手中。 */
+    public boolean activeOrConnecting(String address) {
+        return address != null
+                && address.equalsIgnoreCase(targetAddress)
+                && (connected() || connecting());
     }
 
     public long lastDataAt() {
@@ -76,43 +95,78 @@ public final class BmsService {
         return lastReading;
     }
 
+    /** 若目标设备已连接或正在握手中则保持现状，避免定时触发时反复掐断正在建立的蓝牙连接。 */
+    public void ensureConnected(BluetoothDevice device) {
+        if (device == null) return;
+        if (activeOrConnecting(device.getAddress())) return;
+        connect(device);
+    }
+
+    /** 已连接状态下立即主动请求一帧最新状态。 */
+    public void requestImmediatePoll() {
+        if (connected()) {
+            main.post(() -> write(AntParser.statusRequest()));
+        }
+    }
+
     @SuppressLint("MissingPermission")
     public void connect(BluetoothDevice device) {
-        disconnect();
+        String newAddr = device.getAddress();
+        boolean sameBoard = newAddr != null && newAddr.equalsIgnoreCase(targetAddress);
+        closeGattOnly();
+        if (!sameBoard) {
+            lastReading = null;
+            lastDataAt = 0;
+        }
+        targetAddress = newAddr;
         parser.reset();
         startedAt = SystemClock.elapsedRealtime();
-        lastDataAt = 0;
-        log("连接 " + device.getAddress());
+        connecting = true;
+        connectStartedAt = startedAt;
+        log("连接 " + newAddr);
         post("连接中…", false);
         try {
             // AUTO keeps a dual-mode board reachable when it also advertises BR/EDR.
             gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_AUTO);
         } catch (SecurityException e) {
+            connecting = false;
             post("缺少连接权限", false);
             return;
         } catch (IllegalArgumentException e) {
             gatt = device.connectGatt(context, false, callback);
         }
         if (gatt == null) {
+            connecting = false;
             post("连接失败：无法建立 GATT", false);
         }
     }
 
     @SuppressLint("MissingPermission")
-    public void disconnect() {
+    private void closeGattOnly() {
         stopPolling();
         channel = null;
+        connecting = false;
         polling = false;
         subscribing = false;
-        lastReading = null;
         if (gatt != null) {
-            try {
-                gatt.disconnect();
-                gatt.close();
-            } catch (SecurityException ignored) {
-            }
+            BluetoothGatt old = gatt;
             gatt = null;
+            try {
+                old.disconnect();
+            } catch (Throwable ignored) {
+            }
+            try {
+                old.close();
+            } catch (Throwable ignored) {
+            }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    public void disconnect() {
+        closeGattOnly();
+        lastReading = null;
+        lastDataAt = 0;
         post("未连接", false);
     }
 
@@ -155,38 +209,63 @@ public final class BmsService {
         @SuppressLint("MissingPermission")
         @Override
         public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+            // 忽略已被替换的旧 GATT 实例迟到回调，并确保其句柄关闭，防止污染当前新连接
+            if (gatt != null && g != gatt) {
+                try {
+                    g.close();
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                connectStartedAt = SystemClock.elapsedRealtime();
                 log("已连接 (status=" + status + ")，发现服务…");
                 post("发现服务…", false);
                 try {
-                    g.discoverServices();
+                    if (!g.discoverServices()) {
+                        connecting = false;
+                        closeGattOnly();
+                        post("服务发现未能启动", false);
+                    }
                 } catch (SecurityException e) {
+                    connecting = false;
                     post("缺少连接权限", false);
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 log("链路断开 (status=" + status + ")");
+                connecting = false;
                 channel = null;
                 polling = false;
                 subscribing = false;
                 stopPolling();
+                // 必须立即 close 释放系统 client_if 配额，否则累计 6 次后所有重连都会秒报 status=133
+                try {
+                    g.close();
+                } catch (Throwable ignored) {
+                }
+                if (gatt == g) {
+                    gatt = null;
+                }
                 post("已断开", false);
-                // colorOS drops the link when the app is backgrounded; retry once the user returns.
                 if (status == 133 || status == 8) {
-                    log("状态 " + status + " 通常表示链路被系统回收，请点设备重连");
+                    log("状态 " + status + " 表示蓝牙链路超时或被回收，后台将自动重连");
                 }
             }
         }
 
         @Override
         public void onServicesDiscovered(BluetoothGatt g, int status) {
+            if (gatt != null && g != gatt) return;
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 log("服务发现失败 status=" + status);
+                closeGattOnly();
                 post("服务发现失败", false);
                 return;
             }
             channel = findChannel(g);
             if (channel == null) {
                 log("未找到 FFE1 通道，该设备可能不是蚂蚁保护板");
+                closeGattOnly();
                 post("未找到数据通道", false);
                 return;
             }
@@ -201,8 +280,10 @@ public final class BmsService {
         @SuppressLint("MissingPermission")
         @Override
         public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor descriptor, int status) {
+            if (gatt != null && g != gatt) return;
             if (CCCD.equals(descriptor.getUuid())) {
                 subscribing = false;
+                connecting = false;
                 log("通知已开启 (status=" + status + ")，开始轮询");
                 post("已连接", true);
                 polling = true;
@@ -212,17 +293,20 @@ public final class BmsService {
 
         @Override
         public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] value) {
+            if (gatt != null && g != gatt) return;
             handle(value);
         }
 
         @SuppressWarnings("deprecation")
         @Override
         public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
+            if (gatt != null && g != gatt) return;
             handle(c.getValue());
         }
 
         @Override
         public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
+            if (gatt != null && g != gatt) return;
             log("MTU = " + mtu + " (status=" + status + ")");
             // The MTU answer is the first safe moment to subscribe: the previous GATT op is done.
             if (channel != null && !polling) {
@@ -238,6 +322,7 @@ public final class BmsService {
         log("← " + AntParser.hex(value, 24));
         BmsReading r = parser.feed(value, now);
         if (r != null) {
+            connecting = false;
             lastReading = r;
             if (listener != null) listener.onReading(r);
         }
@@ -278,6 +363,7 @@ public final class BmsService {
         if (d == null) {
             log("通道没有 CCCD，直接开始轮询");
             subscribing = false;
+            connecting = false;
             post("已连接", true);
             polling = true;
             startPolling();
@@ -298,7 +384,7 @@ public final class BmsService {
             log("订阅被占用，200ms 后重试");
             subscribing = false;
             main.postDelayed(() -> {
-                if (channel != null && !polling) enableNotifications(g, c);
+                if (g == gatt && channel != null && !polling) enableNotifications(g, c);
             }, 200L);
         }
     }

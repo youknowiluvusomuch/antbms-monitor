@@ -23,6 +23,12 @@ public final class BootReceiver extends BroadcastReceiver {
         }
         PushSettings settings = new PushSettings(context);
         if (!settings.enabled) return;
-        BmsForegroundService.start(context);
+        try {
+            BmsForegroundService.start(context);
+        } catch (Throwable t) {
+            // Android 12+/14+ 开机瞬间若前台服务受限，先将精确闹钟链挂起，由下一拍闹钟继续拉起
+            PushAlarms.scheduleNext(context, settings.intervalSeconds,
+                    PushAlarms.uptimeNow(), PushAlarms.wallNow());
+        }
     }
 }

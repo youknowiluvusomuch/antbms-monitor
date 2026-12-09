@@ -20,10 +20,8 @@ import java.util.Locale;
  *    fills, the oldest rows are dropped and the newest are kept;
  *  - the <em>totals</em> are running counters that never reset until the user clears the log.
  *
- * The first version only had the window, so the panel printed the window size and stopped counting at
- * the cap. That reads exactly like a send limit, and it is not one: nothing on the send path is capped.
- * Misses are counted once, at append time, from the interval the caller passes in — so the number
- * stays honest after the rows that produced it have aged out.
+ * Activity 与前台服务位于同一进程，统一通过 {@link #shared(Store)} 共享唯一内存实例与同步锁，
+ * 避免双实例各自缓存内存导致界面停留在旧时间或写盘互相覆盖。
  *
  * Everything here is plain Java so the statistics can be run on a JVM without a device.
  */
@@ -74,7 +72,7 @@ public final class SoakLog {
 
         private static String safe(String s) {
             if (s == null) return "";
-            return s.replace('|', '/').replace('\n', ' ');
+            return s.replace('|', '/').replace('\n', ' ').replace('\r', ' ');
         }
     }
 
@@ -102,6 +100,14 @@ public final class SoakLog {
         /** Rows dropped from the window so far. */
         public int dropped;
 
+        /** 最近窗口内的失败原因分类统计，便于一眼区分蓝牙无读数、网络断连与企微限流。 */
+        public int windowFailNoData;
+        public int windowFailRateLimit;
+        public int windowFailNetwork;
+        public int windowFailConfig;
+        public int windowFailOther;
+        public String lastFailSummary = "";
+
         public float successRate() {
             return total == 0 ? 0f : ok * 100f / total;
         }
@@ -121,6 +127,21 @@ public final class SoakLog {
     /** A gap wider than this multiple of the interval counts as a missed tick. */
     private static final float MISS_FACTOR = 1.6f;
 
+    private static SoakLog sharedInstance;
+
+    /** 获取进程内全局唯一实例，确保 MainActivity 与 BmsForegroundService 实时共享内存与锁。 */
+    public static synchronized SoakLog shared(Store store) {
+        if (sharedInstance == null) {
+            sharedInstance = new SoakLog(store);
+        }
+        return sharedInstance;
+    }
+
+    /** 仅供单元测试重置静态单例。 */
+    static synchronized void resetSharedForTest() {
+        sharedInstance = null;
+    }
+
     private final Store store;
     private final List<Entry> entries = new ArrayList<>();
     private long nextSeq = 1;
@@ -138,12 +159,27 @@ public final class SoakLog {
         load();
     }
 
+    /** 从持久化存储重新加载（多进程或外部重置场景下的安全兜底）。 */
+    public synchronized void reload() {
+        entries.clear();
+        nextSeq = 1;
+        totalCount = 0;
+        totalOk = 0;
+        totalFail = 0;
+        totalMissed = 0;
+        lastFiredWall = 0;
+        firstFiredWall = 0;
+        prevFiredWall = 0;
+        load();
+    }
+
     private void load() {
         String raw = store.read();
         if (raw == null || raw.isEmpty()) return;
+        boolean hasTotalsHeader = false;
         for (String line : raw.split(SEP)) {
             if (line.startsWith(TOTALS)) {
-                readTotals(line.substring(TOTALS.length()));
+                hasTotalsHeader = readTotals(line.substring(TOTALS.length()));
                 continue;
             }
             Entry e = Entry.fromLine(line);
@@ -153,11 +189,22 @@ public final class SoakLog {
             }
         }
         trimWindow();
+        // 兼容升级前无 #T| 首行的旧版日志：用现存明细行回填累计值
+        if (!hasTotalsHeader && !entries.isEmpty()) {
+            totalCount = entries.size();
+            for (Entry e : entries) {
+                if (e.ok) totalOk++;
+                else totalFail++;
+                if (firstFiredWall == 0 || e.firedWall < firstFiredWall) firstFiredWall = e.firedWall;
+                if (e.firedWall > lastFiredWall) lastFiredWall = e.firedWall;
+                prevFiredWall = e.firedWall;
+            }
+        }
     }
 
-    private void readTotals(String body) {
+    private boolean readTotals(String body) {
         String[] p = body.split("\\|", -1);
-        if (p.length < 7) return;
+        if (p.length < 7) return false;
         try {
             totalCount = Long.parseLong(p[0]);
             totalOk = Long.parseLong(p[1]);
@@ -166,7 +213,9 @@ public final class SoakLog {
             lastFiredWall = Long.parseLong(p[4]);
             firstFiredWall = Long.parseLong(p[5]);
             prevFiredWall = Long.parseLong(p[6]);
+            return true;
         } catch (NumberFormatException ignored) {
+            return false;
         }
     }
 
@@ -178,6 +227,11 @@ public final class SoakLog {
     /** Drops the oldest detail rows only; the counters above are untouched. */
     private void trimWindow() {
         while (entries.size() > WINDOW) entries.remove(0);
+    }
+
+    /** 返回下一次推送的递增序号（从 1 开始），用于写入企微卡片防重复风控。 */
+    public synchronized long nextSequencePreview() {
+        return nextSeq;
     }
 
     /**
@@ -274,11 +328,39 @@ public final class SoakLog {
             if (prevUptime >= 0 && e.uptimeMs < prevUptime) s.reboots++;
             if (e.uptimeMs > s.longestUptimeMs) s.longestUptimeMs = e.uptimeMs;
             prevUptime = e.uptimeMs;
+
+            if (!e.ok) {
+                classifyFailure(s, e);
+            }
         }
 
         s.avgDriftMs = sumDrift / Math.max(1, entries.size());
         if (s.minGapMs == Long.MAX_VALUE) s.minGapMs = 0;
         return s;
+    }
+
+    private static void classifyFailure(Stats s, Entry e) {
+        String r = e.reason == null ? "" : e.reason;
+        String d = e.detail == null ? "" : e.detail;
+        String combined = d.isEmpty() ? r : (r + ": " + d);
+        s.lastFailSummary = combined;
+
+        boolean perm = d.contains("40101") || d.contains("93000") || d.contains("93004") || d.contains("93008")
+                || d.contains("密钥格式不对");
+        boolean limit = d.contains("45009") || d.contains("45011") || d.contains("HTTP 429")
+                || d.contains("本地频率保护") || d.contains("企微系统繁忙");
+
+        if (r.contains("无读数")) {
+            s.windowFailNoData++;
+        } else if (r.contains("未配置") || perm) {
+            s.windowFailConfig++;
+        } else if (r.contains("限流") || limit) {
+            s.windowFailRateLimit++;
+        } else if (d.contains("网络") || d.contains("超时") || d.contains("HTTP ")) {
+            s.windowFailNetwork++;
+        } else {
+            s.windowFailOther++;
+        }
     }
 
     /** CSV of the detailed window; the totals ride along as a trailing comment line. */

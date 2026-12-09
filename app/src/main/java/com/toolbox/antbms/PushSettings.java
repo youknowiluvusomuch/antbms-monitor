@@ -59,8 +59,19 @@ public final class PushSettings {
                 .apply();
     }
 
+    /** 校验完整 Webhook URL 或纯机器人 Key，保持与 WeComBot 提取逻辑完全一致。 */
     public boolean ready() {
-        return webhook != null && webhook.trim().startsWith("https://");
+        return WeComBot.looksLikeKey(WeComBot.extractKey(webhook));
+    }
+
+    /** 是否已绑定过真实保护板的蓝牙 MAC 地址。 */
+    public boolean hasDevice() {
+        return deviceAddress != null && !deviceAddress.trim().isEmpty();
+    }
+
+    /** 提取当前配置对应的标准化机器人 Key，用于识别用户是否更换了 Webhook。 */
+    public String webhookKey() {
+        return WeComBot.extractKey(webhook);
     }
 
     /** Notified whenever the service rewrites the stored values, so the screen can refresh. */
