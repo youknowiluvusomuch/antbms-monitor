@@ -143,10 +143,12 @@ public final class BmsForegroundService extends Service {
         e.uptimeMs = uptime;
         e.driftMs = nextScheduledWall == 0 ? 0 : firedWall - nextScheduledWall;
 
+        int interval = settings.intervalSeconds;
+
         if (!settings.ready()) {
             e.ok = false;
             e.reason = "未配置 webhook";
-            soak.append(e);
+            soak.append(e, interval);
             armNextTick();
             return;
         }
@@ -155,7 +157,7 @@ public final class BmsForegroundService extends Service {
         if (r == null) {
             e.ok = false;
             e.reason = "无读数";
-            soak.append(e);
+            soak.append(e, interval);
             armNextTick();
             return;
         }
@@ -167,7 +169,7 @@ public final class BmsForegroundService extends Service {
             e.detail = detail;
             SoakLog.Entry copy = e;
             copy.gapMs = nextScheduledWall == 0 ? 0 : copy.firedWall - nextScheduledWall;
-            soak.append(copy);
+            soak.append(copy, interval);
             armNextTick();
             updateNotification(ok ? "上次推送成功" : ("上次推送失败：" + detail));
         });

@@ -976,7 +976,8 @@ public final class MainActivity extends Activity {
                 e.ok = ok;
                 e.reason = "手动测试";
                 e.detail = detail;
-                soak.append(e);
+                // 间隔传 0：手动发送不参与漏触发判定，但照样计入累计次数
+                soak.append(e, 0);
                 refreshSoakPanel();
             }
         });
@@ -1169,16 +1170,30 @@ public final class MainActivity extends Activity {
             return;
         }
         boolean healthy = s.continuity() >= 95f;
-        soakHeadline.setText(String.format(Locale.ROOT, "%d 次触发 · 连续率 %.0f%%", s.total, s.continuity()));
+        soakHeadline.setText(String.format(Locale.ROOT, "%s 次触发 · 连续率 %.0f%%",
+                count(s.total), s.continuity()));
         soakHeadline.setTextColor(healthy ? C_CHARGE : (s.continuity() >= 80f ? C_DISCHARGE : C_BAD));
 
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format(Locale.ROOT, "成功率 %.0f%%（%d 成功 / %d 失败）\n", s.successRate(), s.ok, s.fail));
+        sb.append(String.format(Locale.ROOT, "成功率 %.0f%%（%s 成功 / %s 失败）\n",
+                s.successRate(), count(s.ok), count(s.fail)));
         sb.append(String.format(Locale.ROOT, "覆盖时长 %s　重启 %d 次\n", duration(s.coveredMs), s.reboots));
         sb.append(String.format(Locale.ROOT, "间隔 最小 %.1fs / 最大 %.1fs\n", s.minGapMs / 1000f, s.maxGapMs / 1000f));
         sb.append(String.format(Locale.ROOT, "漂移 平均 %dms / 最大 %dms\n", s.avgDriftMs, s.maxDriftMs));
-        sb.append(String.format(Locale.ROOT, "漏触发 %d 次（间隔 > %.1f 倍）", s.missed, 1.6f));
+        sb.append(String.format(Locale.ROOT, "漏触发 %d 次（间隔 > %.1f 倍）\n", s.missed, 1.6f));
+        if (s.trimmed) {
+            // 明细只保留最近这些行，累计值不受影响——写清楚，免得被当成发送上限
+            sb.append(String.format(Locale.ROOT, "明细保留最近 %d 条（已滚出 %s 条），累计不受影响",
+                    s.windowSize, count(s.dropped)));
+        } else {
+            sb.append(String.format(Locale.ROOT, "明细保留全部 %d 条", s.windowSize));
+        }
         soakBody.setText(sb.toString());
+    }
+
+    /** 1234 -> "1,234"，让五位数一眼能读。 */
+    private static String count(int n) {
+        return String.format(Locale.ROOT, "%,d", n);
     }
 
     private static String duration(long ms) {
@@ -1189,11 +1204,12 @@ public final class MainActivity extends Activity {
     }
 
     private void exportSoakCsv() {
-        String csv = soak == null ? "" : soak.toCsv();
-        if (csv.isEmpty() || csv.split("\n").length <= 1) {
+        SoakLog.Stats before = soakStats();
+        if (before == null || before.total == 0) {
             toast("还没有可导出的记录");
             return;
         }
+        String csv = soak.toCsv();
         java.io.File dir = new java.io.File(getExternalFilesDir(null), "soak");
         if (!dir.exists() && !dir.mkdirs()) {
             toast("无法创建导出目录");

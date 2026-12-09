@@ -12,8 +12,20 @@ import java.util.Locale;
  *
  * The gap between scheduledAt and firedAt is the number that matters. A phone that holds the alarm
  * chain shows drifts in the tens of milliseconds; a phone that froze the process for six minutes shows
- * exactly that, and the record keeps it. Everything here is plain Java so the statistics can be run
- * on a JVM without a device.
+ * exactly that, and the record keeps it.
+ *
+ * Two things are kept apart on purpose:
+ *
+ *  - the <em>window</em> is the detailed row list, capped so the stored blob stays small. When it
+ *    fills, the oldest rows are dropped and the newest are kept;
+ *  - the <em>totals</em> are running counters that never reset until the user clears the log.
+ *
+ * The first version only had the window, so the panel printed the window size and stopped counting at
+ * the cap. That reads exactly like a send limit, and it is not one: nothing on the send path is capped.
+ * Misses are counted once, at append time, from the interval the caller passes in — so the number
+ * stays honest after the rows that produced it have aged out.
+ *
+ * Everything here is plain Java so the statistics can be run on a JVM without a device.
  */
 public final class SoakLog {
 
@@ -68,28 +80,32 @@ public final class SoakLog {
 
     /** What the panel shows. */
     public static final class Stats {
+        /** Rows still held in the detailed window. */
+        public int windowSize;
+        /** Every tick ever recorded since the last clear — not capped. */
         public int total;
         public int ok;
         public int fail;
-        public int missed;          // ticks whose gap ran past 1.6 x the interval
+        public int missed;
         public long maxGapMs;
         public long minGapMs;
         public long maxDriftMs;
         public long avgDriftMs;
-        public long coveredMs;      // wall-clock span the log covers
-        public int reboots;         // times uptime went backwards
+        public long coveredMs;
+        public int reboots;
         public long longestUptimeMs;
         public long lastFiredWall;
+        public long firstFiredWall;
         public int intervalSeconds;
+        /** True once the window started dropping rows; the panel says so instead of silently freezing. */
+        public boolean trimmed;
+        /** Rows dropped from the window so far. */
+        public int dropped;
 
         public float successRate() {
             return total == 0 ? 0f : ok * 100f / total;
         }
 
-        /**
-         * Share of the transitions that arrived inside the window, as a percentage.
-         * With one entry there is no transition to judge, so it reads 100 rather than 0.
-         */
         public float continuity() {
             if (total <= 1) return 100f;
             int transitions = total - 1;
@@ -97,12 +113,25 @@ public final class SoakLog {
         }
     }
 
-    private static final int MAX_ENTRIES = 400;
+    /** Detail rows kept on disk. The running totals are unaffected by this number. */
+    public static final int WINDOW = 400;
     private static final String SEP = "\n";
+    /** Prefix that carries the counters, so they survive window trimming. */
+    private static final String TOTALS = "#T|";
+    /** A gap wider than this multiple of the interval counts as a missed tick. */
+    private static final float MISS_FACTOR = 1.6f;
 
     private final Store store;
     private final List<Entry> entries = new ArrayList<>();
     private long nextSeq = 1;
+
+    private long totalCount;
+    private long totalOk;
+    private long totalFail;
+    private long totalMissed;
+    private long lastFiredWall;
+    private long firstFiredWall;
+    private long prevFiredWall;
 
     public SoakLog(Store store) {
         this.store = store;
@@ -113,31 +142,80 @@ public final class SoakLog {
         String raw = store.read();
         if (raw == null || raw.isEmpty()) return;
         for (String line : raw.split(SEP)) {
+            if (line.startsWith(TOTALS)) {
+                readTotals(line.substring(TOTALS.length()));
+                continue;
+            }
             Entry e = Entry.fromLine(line);
             if (e != null) {
                 entries.add(e);
                 if (e.seq >= nextSeq) nextSeq = e.seq + 1;
             }
         }
-        trim();
+        trimWindow();
     }
 
-    private void trim() {
-        while (entries.size() > MAX_ENTRIES) entries.remove(0);
+    private void readTotals(String body) {
+        String[] p = body.split("\\|", -1);
+        if (p.length < 7) return;
+        try {
+            totalCount = Long.parseLong(p[0]);
+            totalOk = Long.parseLong(p[1]);
+            totalFail = Long.parseLong(p[2]);
+            totalMissed = Long.parseLong(p[3]);
+            lastFiredWall = Long.parseLong(p[4]);
+            firstFiredWall = Long.parseLong(p[5]);
+            prevFiredWall = Long.parseLong(p[6]);
+        } catch (NumberFormatException ignored) {
+        }
     }
 
-    public synchronized void append(Entry e) {
+    private String totalsLine() {
+        return TOTALS + totalCount + "|" + totalOk + "|" + totalFail + "|" + totalMissed
+                + "|" + lastFiredWall + "|" + firstFiredWall + "|" + prevFiredWall;
+    }
+
+    /** Drops the oldest detail rows only; the counters above are untouched. */
+    private void trimWindow() {
+        while (entries.size() > WINDOW) entries.remove(0);
+    }
+
+    /**
+     * Records one tick. {@code intervalSeconds} is what the schedule was set to; pass 0 for a manual
+     * send, where a wide gap means nothing. The miss decision is made here, once, so it survives the
+     * row being trimmed out later.
+     */
+    public synchronized void append(Entry e, int intervalSeconds) {
         e.seq = nextSeq++;
+
+        if (intervalSeconds > 0 && prevFiredWall > 0
+                && e.firedWall - prevFiredWall > (long) (intervalSeconds * 1000L * MISS_FACTOR)) {
+            totalMissed++;
+        }
+
+        totalCount++;
+        if (e.ok) totalOk++;
+        else totalFail++;
+
+        if (firstFiredWall == 0 || e.firedWall < firstFiredWall) firstFiredWall = e.firedWall;
+        if (e.firedWall > lastFiredWall) lastFiredWall = e.firedWall;
+        prevFiredWall = e.firedWall;
+
         entries.add(e);
-        trim();
+        trimWindow();
         flush();
+    }
+
+    /** Convenience for manual sends and probes: no miss evaluation. */
+    public synchronized void append(Entry e) {
+        append(e, 0);
     }
 
     private void flush() {
         StringBuilder sb = new StringBuilder();
+        sb.append(totalsLine());
         for (Entry e : entries) {
-            if (sb.length() > 0) sb.append(SEP);
-            sb.append(e.toLine());
+            sb.append(SEP).append(e.toLine());
         }
         store.write(sb.toString());
     }
@@ -149,24 +227,40 @@ public final class SoakLog {
     public synchronized void clear() {
         entries.clear();
         nextSeq = 1;
+        totalCount = 0;
+        totalOk = 0;
+        totalFail = 0;
+        totalMissed = 0;
+        lastFiredWall = 0;
+        firstFiredWall = 0;
+        prevFiredWall = 0;
         store.write("");
     }
 
     public synchronized Stats stats(int intervalSeconds) {
         Stats s = new Stats();
         s.intervalSeconds = intervalSeconds;
-        s.total = entries.size();
+        s.windowSize = entries.size();
+        s.dropped = (int) Math.max(0, totalCount - entries.size());
+        s.trimmed = s.dropped > 0;
+
+        // The counters carry the history the window no longer holds.
+        s.total = (int) Math.min(Integer.MAX_VALUE, totalCount);
+        s.ok = (int) Math.min(Integer.MAX_VALUE, totalOk);
+        s.fail = (int) Math.min(Integer.MAX_VALUE, totalFail);
+        s.missed = (int) Math.min(Integer.MAX_VALUE, totalMissed);
+        s.lastFiredWall = lastFiredWall;
+        s.firstFiredWall = firstFiredWall;
+        s.coveredMs = Math.max(0, lastFiredWall - firstFiredWall);
+
         if (entries.isEmpty()) return s;
 
         long prevUptime = -1;
         long prevFired = -1;
         long sumDrift = 0;
         s.minGapMs = Long.MAX_VALUE;
-        long missThreshold = intervalSeconds * 1600L;
 
         for (Entry e : entries) {
-            if (e.ok) s.ok++;
-            else s.fail++;
             sumDrift += Math.abs(e.driftMs);
             s.maxDriftMs = Math.max(s.maxDriftMs, Math.abs(e.driftMs));
 
@@ -174,24 +268,20 @@ public final class SoakLog {
                 long gap = e.firedWall - prevFired;
                 s.maxGapMs = Math.max(s.maxGapMs, gap);
                 s.minGapMs = Math.min(s.minGapMs, gap);
-                if (gap > missThreshold) s.missed++;
             }
             prevFired = e.firedWall;
 
             if (prevUptime >= 0 && e.uptimeMs < prevUptime) s.reboots++;
             if (e.uptimeMs > s.longestUptimeMs) s.longestUptimeMs = e.uptimeMs;
             prevUptime = e.uptimeMs;
-
-            s.lastFiredWall = Math.max(s.lastFiredWall, e.firedWall);
         }
-        s.avgDriftMs = sumDrift / Math.max(1, s.total);
+
+        s.avgDriftMs = sumDrift / Math.max(1, entries.size());
         if (s.minGapMs == Long.MAX_VALUE) s.minGapMs = 0;
-        Entry first = entries.get(0);
-        s.coveredMs = Math.max(0, s.lastFiredWall - first.firedWall);
         return s;
     }
 
-    /** CSV for pulling off the phone; columns line up with the soak panel's numbers. */
+    /** CSV of the detailed window; the totals ride along as a trailing comment line. */
     public synchronized String toCsv() {
         SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT);
         StringBuilder sb = new StringBuilder("seq,scheduled,fired,gap_s,drift_ms,uptime_s,ok,reason,detail\n");
@@ -206,10 +296,12 @@ public final class SoakLog {
                     .append(e.reason).append(',')
                     .append(e.detail).append('\n');
         }
+        sb.append("# total=").append(totalCount)
+                .append(" ok=").append(totalOk)
+                .append(" fail=").append(totalFail)
+                .append(" missed=").append(totalMissed)
+                .append(" window=").append(entries.size())
+                .append('\n');
         return sb.toString();
-    }
-
-    private SoakLog() {
-        this.store = null;
     }
 }
