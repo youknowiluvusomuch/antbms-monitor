@@ -938,10 +938,11 @@ public final class MainActivity extends Activity {
                     push.intervalSeconds = PushSettings.INTERVALS[which];
                     push.save();
                     if (push.enabled) {
-                        // Re-arm now: the service restarts the chain with the new period.
-                        PushAlarms.cancel(MainActivity.this);
-                        BmsForegroundService.stop(MainActivity.this);
+                        // Re-sending ACTION_START is enough: the service reloads the settings and
+                        // re-arms the same PendingIntent with the new period. Stopping it first
+                        // would race with stopSelf and could leave the chain cancelled.
                         BmsForegroundService.start(MainActivity.this);
+                        appendLog("推送间隔改为 " + PushSettings.describe(push.intervalSeconds));
                     }
                     refreshPushStatus();
                     dialog.dismiss();
@@ -1042,6 +1043,7 @@ public final class MainActivity extends Activity {
             pushStatus.setTextColor(C_MUTED);
         } else if (push.enabled) {
             sb.append("定时中 · 每 ").append(PushSettings.describe(push.intervalSeconds)).append(" 一次");
+            if (PushAlarms.exactAllowed(this)) sb.append(" · 持续运行中");
             pushStatus.setTextColor(C_CHARGE);
         } else {
             sb.append("已配置 · 定时未开启");

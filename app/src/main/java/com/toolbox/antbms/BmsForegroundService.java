@@ -41,6 +41,30 @@ public final class BmsForegroundService extends Service {
     private long nextScheduledWall;
     private String lastLine = "等待读数";
 
+    /** Fires if no tick arrives, and re-arms the chain itself. Survives a cleared AlarmManager. */
+    private final android.os.Handler guard = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable watchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (!settings.enabled) return;
+            // Three intervals of silence means the alarm will not come back on its own.
+            long overdue = PushAlarms.wallNow() - lastTickWall;
+            long limit = Math.max(90_000L, settings.intervalSeconds * 3000L);
+            if (overdue > limit) {
+                armNextTick();
+                bindSavedBoard();
+                updateNotification("看门狗补排一次（" + (overdue / 1000) + "s 无触发）");
+            }
+            guard.postDelayed(this, Math.max(30_000L, settings.intervalSeconds * 1000L / 2L));
+        }
+    };
+    private volatile long lastTickWall;
+    /** Consecutive non-permanent failures, surfaced in the notification only. Never stops the chain. */
+    private int failures;
+    /** True while a webhook POST is in flight, so a slow socket cannot pile up overlapping sends. */
+    private final java.util.concurrent.atomic.AtomicBoolean inFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -85,10 +109,15 @@ public final class BmsForegroundService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            stopWatchdog();
             stopForegroundCompat();
             stopSelf();
             return START_NOT_STICKY;
         }
+
+        // The activity writes the settings; this process must not hold a stale copy. Redoing the
+        // read here is what makes an interval change take effect on the very next tick.
+        settings.reload();
 
         startInForeground();
         bindSavedBoard();
@@ -99,6 +128,7 @@ public final class BmsForegroundService extends Service {
             // Fresh start or a restart after the system killed us: rebuild the chain immediately.
             armNextTick();
         }
+        startWatchdog();
         return START_STICKY;
     }
 
@@ -142,14 +172,21 @@ public final class BmsForegroundService extends Service {
         e.firedWall = firedWall;
         e.uptimeMs = uptime;
         e.driftMs = nextScheduledWall == 0 ? 0 : firedWall - nextScheduledWall;
+        e.gapMs = e.driftMs;
 
         int interval = settings.intervalSeconds;
+
+        // The next alarm is armed before anything can fail. The chain used to be re-armed from the
+        // send callback, so a callback that never arrived — a stalled socket, a killed process, an
+        // exception in the worker — stopped the whole schedule until the user pressed start again.
+        // Arming first makes "keeps sending until the human stops it" a structural property rather
+        // than something that depends on every send succeeding.
+        armNextTick();
 
         if (!settings.ready()) {
             e.ok = false;
             e.reason = "未配置 webhook";
             soak.append(e, interval);
-            armNextTick();
             return;
         }
 
@@ -158,20 +195,47 @@ public final class BmsForegroundService extends Service {
             e.ok = false;
             e.reason = "无读数";
             soak.append(e, interval);
-            armNextTick();
+            // Nothing to send, but keep the link warm so the next tick has data.
+            bindSavedBoard();
+            return;
+        }
+
+        // A send still running from an earlier tick means the network is slower than the interval.
+        // Record the skip and let the next tick try; the chain is already armed either way.
+        if (!inFlight.compareAndSet(false, true)) {
+            e.ok = false;
+            e.reason = "上一轮未完成";
+            soak.append(e, interval);
             return;
         }
 
         String markdown = PushCard.markdown(r, settings.invertCurrent, "前台服务 · " + lastLine);
         bot.send(settings.webhook, markdown, (ok, detail) -> {
+            inFlight.set(false);
             e.ok = ok;
             e.reason = ok ? "ok" : "send";
             e.detail = detail;
-            SoakLog.Entry copy = e;
-            copy.gapMs = nextScheduledWall == 0 ? 0 : copy.firedWall - nextScheduledWall;
-            soak.append(copy, interval);
-            armNextTick();
-            updateNotification(ok ? "上次推送成功" : ("上次推送失败：" + detail));
+            soak.append(e, interval);
+
+            if (ok) {
+                failures = 0;
+                updateNotification("上次推送成功 · 每 " + PushSettings.describe(interval));
+                return;
+            }
+
+            if (WeComBot.isRateLimited(detail)) {
+                // Too fast for the robot: push the next alarm out instead of retrying into the limit.
+                int slower = Math.min(600, Math.max(interval * 2, interval + 30));
+                settings.intervalSeconds = slower;
+                settings.save();
+                armNextTick();
+                updateNotification("触发频率限制，已放慢到 " + PushSettings.describe(slower));
+            } else if (WeComBot.isPermanent(detail)) {
+                updateNotification("webhook 无效，请在 App 里重新配置");
+            } else {
+                failures++;
+                updateNotification("推送失败（连续 " + failures + " 次）：" + detail);
+            }
         });
     }
 
@@ -179,7 +243,19 @@ public final class BmsForegroundService extends Service {
         long scheduled = PushAlarms.scheduleNext(this, settings.intervalSeconds,
                 PushAlarms.uptimeNow(), PushAlarms.wallNow());
         nextScheduledWall = scheduled;
-        updateNotification(scheduled == 0 ? "闹钟未排上" : "下次 " + PushSettings.describe(settings.intervalSeconds) + " 后");
+        lastTickWall = PushAlarms.wallNow();
+        updateNotification(scheduled == 0
+                ? "闹钟未排上"
+                : "下次 " + PushSettings.describe(settings.intervalSeconds) + " 后");
+    }
+
+    private void startWatchdog() {
+        guard.removeCallbacks(watchdog);
+        guard.postDelayed(watchdog, Math.max(30_000L, settings.intervalSeconds * 1000L));
+    }
+
+    private void stopWatchdog() {
+        guard.removeCallbacksAndMessages(null);
     }
 
     // ------------------------------------------------------------ notification
@@ -241,7 +317,14 @@ public final class BmsForegroundService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        PushAlarms.cancel(this);
+        stopWatchdog();
+        // Cancel only when the user actually turned the schedule off. The system also destroys this
+        // service when it reclaims memory; cancelling then would kill the alarm that is supposed to
+        // bring us back, and the chain would stay dead until someone opened the app.
+        settings.reload();
+        if (!settings.enabled) {
+            PushAlarms.cancel(this);
+        }
         if (bot != null) bot.shutdown();
         if (bms != null) bms.disconnect();
     }

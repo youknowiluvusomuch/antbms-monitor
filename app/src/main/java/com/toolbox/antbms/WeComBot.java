@@ -107,6 +107,12 @@ public final class WeComBot {
                 } else {
                     deliver(callback, false, "errcode=" + errcode + " " + answer.optString("errmsg"));
                 }
+            } catch (java.net.SocketTimeoutException e) {
+                deliver(callback, false, "超时：" + e.getMessage());
+            } catch (java.net.UnknownHostException e) {
+                deliver(callback, false, "网络不可用");
+            } catch (java.io.IOException e) {
+                deliver(callback, false, "网络错误：" + e.getMessage());
             } catch (Exception e) {
                 deliver(callback, false, String.valueOf(e.getMessage()));
             } finally {
@@ -118,6 +124,16 @@ public final class WeComBot {
     private void deliver(Callback callback, boolean ok, String detail) {
         if (callback == null) return;
         main.post(() -> callback.onResult(ok, detail));
+    }
+
+    /** 45009 is the robot's own rate limit; the caller should slow down rather than retry. */
+    public static boolean isRateLimited(String detail) {
+        return detail != null && detail.contains("45009");
+    }
+
+    /** 40101 / 93000 mean the webhook itself is wrong; retrying will never help. */
+    public static boolean isPermanent(String detail) {
+        return detail != null && (detail.contains("40101") || detail.contains("93000"));
     }
 
     /** The card that lands in the group chat; the text itself lives in PushCard so it stays testable. */
